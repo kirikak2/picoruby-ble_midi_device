@@ -341,7 +341,18 @@ static bool tx_flush(void)
  * GAP / advertising
  * ------------------------------------------------------------------- */
 
+static void adv_start_locked(void);
+
+/* Claim and start under the owner's procedure lock: the BLE class taking
+ * the advertising over waits for a start of ours under way */
 static void adv_start(void)
+{
+    picoruby_nimble_proc_lock();
+    adv_start_locked();
+    picoruby_nimble_proc_unlock();
+}
+
+static void adv_start_locked(void)
 {
     if (!s_wanted || !s_held || s_conn != BLE_HS_CONN_HANDLE_NONE) return;
     if (!picoruby_nimble_synced()) return;
@@ -604,10 +615,12 @@ static void do_disable(void)
     if (s_wanted || !s_held) return;
     uint16_t conn = s_conn;
     if (conn != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    picoruby_nimble_proc_lock();
     if (picoruby_nimble_holds(&s_client, PICORUBY_NIMBLE_PROC_ADV)) {
         ble_gap_adv_stop();
         picoruby_nimble_unclaim(&s_client, PICORUBY_NIMBLE_PROC_ADV);
     }
+    picoruby_nimble_proc_unlock();
     link_down();
     s_held = false;
     picoruby_nimble_release(&s_client);
