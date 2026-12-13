@@ -11,6 +11,7 @@
 #include <mruby/hash.h>
 
 #include "../../include/ble_midi_device.h"
+#include "midi_packet.h"   /* picoruby-midi_transport */
 
 static const char *const STATE_NAMES[] = {
     "off", "starting", "advertising", "linked", "connected", "error",
@@ -56,6 +57,57 @@ mrb_bmd_read_available(mrb_state *mrb, mrb_value self)
     int n = BLE_MIDI_DEVICE_read_packet(buf, sizeof(buf));
     if (n <= 0) return mrb_nil_value();
     return mrb_str_new(mrb, (const char *)buf, n);
+}
+
+/*
+ * For the picoruby-midibase transport (mrblib_midibase/, mruby only): the
+ * bytes of what the central sent, at once, each with the time it was sent.
+ */
+static midi_packet_reader_t s_reader;
+static int64_t s_reading_sent, s_read_sent;   /* the packet being read / the byte last read */
+
+static int
+read_now(void *arg, uint8_t pkt[4])
+{
+    (void)arg;
+    return BLE_MIDI_DEVICE_read_now(pkt, &s_reading_sent) ? 4 : 0;
+}
+
+/* BLE_MIDI_DEVICE#_read_byte -> the next MIDI byte, or nil */
+static mrb_value
+mrb_bmd_read_byte(mrb_state *mrb, mrb_value self)
+{
+    int b = midi_packet_reader_next(&s_reader, read_now, NULL);
+    if (b < 0) return mrb_nil_value();
+    s_read_sent = s_reading_sent;
+    return mrb_fixnum_value(b);
+}
+
+/* BLE_MIDI_DEVICE#_read_timestamp_us -> when the byte _read_byte returned
+ * last was sent (Machine.uptime_us's clock), or nil before any */
+static mrb_value
+mrb_bmd_read_timestamp_us(mrb_state *mrb, mrb_value self)
+{
+    return s_read_sent ? mrb_int_value(mrb, (mrb_int)s_read_sent) : mrb_nil_value();
+}
+
+static int
+write_packet(void *arg, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    (void)arg;
+    return BLE_MIDI_DEVICE_send_packet(0, cin, b1, b2, b3);
+}
+
+/* BLE_MIDI_DEVICE#_write_message(bytes) -> bytes sent, or -1
+ * `bytes` is one whole message as MIDIBASE.encode makes it. */
+static mrb_value
+mrb_bmd_write_message(mrb_state *mrb, mrb_value self)
+{
+    mrb_value str;
+    mrb_get_args(mrb, "S", &str);
+    size_t n = RSTRING_LEN(str);
+    int ret = midi_packet_send_message((const uint8_t *)RSTRING_PTR(str), n, write_packet, NULL);
+    return mrb_fixnum_value(ret == 0 ? (mrb_int)n : -1);
 }
 
 static mrb_value
@@ -169,6 +221,9 @@ mrb_picoruby_ble_midi_device_gem_init(mrb_state *mrb)
     mrb_define_method_id(mrb, cls, MRB_SYM(_send_packet),     mrb_bmd_send_packet,     MRB_ARGS_REQ(5));
     mrb_define_method_id(mrb, cls, MRB_SYM(_bytes_available), mrb_bmd_bytes_available, MRB_ARGS_NONE());
     mrb_define_method_id(mrb, cls, MRB_SYM(_read_available),  mrb_bmd_read_available,  MRB_ARGS_NONE());
+    mrb_define_method_id(mrb, cls, MRB_SYM(_read_byte),       mrb_bmd_read_byte,       MRB_ARGS_NONE());
+    mrb_define_method_id(mrb, cls, MRB_SYM(_read_timestamp_us), mrb_bmd_read_timestamp_us, MRB_ARGS_NONE());
+    mrb_define_method_id(mrb, cls, MRB_SYM(_write_message),   mrb_bmd_write_message,   MRB_ARGS_REQ(1));
 
     mrb_define_class_method_id(mrb, cls, MRB_SYM(_available),  mrb_bmd_available,  MRB_ARGS_NONE());
     mrb_define_class_method_id(mrb, cls, MRB_SYM(_enable),     mrb_bmd_enable,     MRB_ARGS_REQ(1));
