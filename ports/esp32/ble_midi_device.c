@@ -31,10 +31,9 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #include "nimble_owner.h"       /* picoruby-ble's ESP32 port */
-#include "ble_midi_codec.h"     /* picoruby-midi */
-#include "midi_timed_ring.h"
-#include "midi.h"
-#include "midi_route.h"
+#include "ble_midi_codec.h"     /* picoruby-midi_transport */
+#include "midi_timed_ring.h"    /* picoruby-midi_transport */
+#include "midi_transport.h"     /* picoruby-midi_transport */
 
 void ble_store_config_init(void);   /* NimBLE's store/config, no header of its own */
 
@@ -155,7 +154,7 @@ static void rx_push(void *arg, const uint8_t pkt[4], uint16_t ts)
 {
     (void)arg;
     int64_t at = ble_midi_sync_release(&s_sync, ts, s_rx_now, s_rx_budget);
-    if (!midi_timed_ring_push(s_rx, pkt, at)) {
+    if (!midi_timed_ring_push(s_rx, pkt, at, ble_midi_sync_sent_us(&s_sync))) {
         s_stats.rx_dropped++;
         return;
     }
@@ -198,6 +197,12 @@ int BLE_MIDI_DEVICE_read_packet(uint8_t *buf, size_t maxlen)
 {
     if (s_rx == NULL) return 0;
     return midi_timed_ring_read(s_rx, buf, maxlen);
+}
+
+bool BLE_MIDI_DEVICE_read_now(uint8_t pkt[4], int64_t *sent_us)
+{
+    if (s_rx == NULL) return false;
+    return midi_timed_ring_pop_now(s_rx, pkt, sent_us);
 }
 
 void BLE_MIDI_DEVICE_set_rx_latency(int32_t us)
@@ -493,8 +498,11 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             s_subscribed = event->subscribe.cur_notify;
             s_state = s_subscribed ? BLE_MIDI_DEVICE_CONNECTED : BLE_MIDI_DEVICE_LINKED;
             if (s_subscribed && !was) {
-                /* routes made before the link came up want the input task */
-                if (MIDI_Input_was_started() && !MIDI_Input_is_running()) MIDI_Input_start();
+                /* routes made before the link came up want the input task:
+                 * whoever reads the transports (picoruby-midi) hears of it */
+                MIDI_transport_notify(s_bit, MIDI_TRANSPORT_EV_CONNECTED);
+            } else if (!s_subscribed && was) {
+                MIDI_transport_notify(s_bit, MIDI_TRANSPORT_EV_DISCONNECTED);
             }
             if (!s_subscribed) tx_clear();
         }
@@ -667,11 +675,19 @@ static const midi_transport_ops_t s_ops = {
     .transport_id    = MIDI_TRANSPORT_ID_BLE,
 };
 
+/* Received packets are due: wake whoever reads them */
+static void rx_wake(void *arg)
+{
+    (void)arg;
+    MIDI_transport_notify(s_bit, MIDI_TRANSPORT_EV_DATA_READY);
+}
+
 int BLE_MIDI_DEVICE_init(void)
 {
     if (s_inited) return 0;
     /* Buffers off the .bss (docs/MEMORY_ALLOCATION.md); PSRAM is fine */
-    if (s_rx == NULL) s_rx = midi_timed_ring_new(BLE_MIDI_DEVICE_RX_PACKETS, "ble_midi_dev_rx");
+    if (s_rx == NULL) s_rx = midi_timed_ring_new(BLE_MIDI_DEVICE_RX_PACKETS, "ble_midi_dev_rx",
+                                                     rx_wake, NULL);
     s_tx = heap_caps_calloc(BLE_MIDI_DEVICE_TX_PACKETS, sizeof(tx_entry_t), MALLOC_CAP_8BIT);
     s_txbuf = heap_caps_malloc(TX_BUF_MAX, MALLOC_CAP_8BIT);
     if (!s_rx || !s_tx || !s_txbuf) {
@@ -694,12 +710,12 @@ int BLE_MIDI_DEVICE_init(void)
 
     s_transport.ops = &s_ops;
     s_transport.ctx = NULL;
-    s_bit = MIDI_transport_register(&s_transport);
+    /* A packet source, and its clock is measured (Tempo's BLE source) */
+    s_bit = MIDI_transport_register_with(&s_transport,
+                                         MIDI_TRANSPORT_F_PACKET_SOURCE | MIDI_TRANSPORT_F_TRACK_CLOCK);
     if (s_bit == 0) {
         ESP_LOGW(TAG, "MIDI transport registry full: BLE-MIDI device is no transport");
     } else {
-        MIDI_Input_add_packet_source(s_bit);
-        MIDI_Input_track_clock(s_bit);   /* external BPM (Tempo's BLE source) */
         ESP_LOGI(TAG, "BLE-MIDI device is transport 0x%04X", (unsigned)s_bit);
     }
     s_inited = true;
@@ -775,6 +791,7 @@ int  BLE_MIDI_DEVICE_send_packet(uint8_t cable, uint8_t cin, uint8_t b1, uint8_t
 }
 int  BLE_MIDI_DEVICE_bytes_available(void) { return 0; }
 int  BLE_MIDI_DEVICE_read_packet(uint8_t *buf, size_t maxlen) { (void)buf; (void)maxlen; return 0; }
+bool BLE_MIDI_DEVICE_read_now(uint8_t pkt[4], int64_t *sent_us) { (void)pkt; (void)sent_us; return false; }
 void BLE_MIDI_DEVICE_disconnect(void) {}
 void BLE_MIDI_DEVICE_set_rx_latency(int32_t us) { (void)us; }
 int32_t BLE_MIDI_DEVICE_rx_latency_setting(void) { return 0; }

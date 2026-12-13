@@ -30,7 +30,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#include "midi_transport.h"   /* picoruby-midi: midi_tmask_t */
+#include "midi_transport.h"   /* picoruby-midi_transport: midi_tmask_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -68,6 +68,10 @@ int BLE_MIDI_DEVICE_send_packet(uint8_t cable, uint8_t cin,
 /* 4-byte USB-MIDI packets from the central */
 int BLE_MIDI_DEVICE_bytes_available(void);
 int BLE_MIDI_DEVICE_read_packet(uint8_t *buf, size_t maxlen);
+/* The oldest packet the central sent, at once (not spaced out), and when it
+ * was sent on the local clock (esp_timer us). false when there is none. For
+ * the picoruby-midibase adapter; use it or read_packet, not both. */
+bool BLE_MIDI_DEVICE_read_now(uint8_t pkt[4], int64_t *sent_us);
 
 /* Receive timing correction: -1 automatic (connection interval + margin),
  * 0 off, otherwise microseconds (at most 100 ms). Takes effect at once. */
