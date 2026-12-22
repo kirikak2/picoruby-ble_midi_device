@@ -26,9 +26,8 @@ BLE_MIDI_DEVICE.rx_latency = 20           # ms (:auto by default, 0 = off)
 - Incoming messages keep the spacing of the central's timestamps
   (`rx_latency`; a constant delay instead of the connection interval's
   jitter). picoruby-midi_transport's `ble_midi_sync_*` and picoruby-midi's `midi_timed_ring.h`.
-- On ESP32, works alongside picoruby-ble's `BLE` class: while its
-  peripheral advertises, ours pauses (one advertising set at a time). Not
-  on RP2040 / RP2350.
+- Works alongside picoruby-ble's `BLE` class: while its peripheral
+  advertises, ours pauses (one advertising set at a time).
 - The link is process-wide C state: it survives script changes.
 
 ## With picoruby-midibase
@@ -75,17 +74,19 @@ ble.putevent(:note_on, 0, 60, 100)                 # to the central
 
 `ports/rp2040/ble_midi_device.c` is the same C API and behaviour on BTstack,
 for a Pico W / Pico 2 W (CYW43439). The BTstack host is shared with
-picoruby-ble_midi_host: picoruby-midi_transport's
-`ports/rp2040/ble_midi_btstack.c` sets L2CAP, SM (Just Works, bonding), the
-ATT server and the GATT client up once and powers the HCI while either gem
-uses it.
+picoruby-ble_midi_host and picoruby-ble's `BLE` class: the device is a client of
+picoruby-ble's shared owner (`ports/rp2040/btstack_owner.h`), which sets L2CAP,
+SM (Just Works, bonding), the ATT server and the GATT client up once, powers
+the HCI while any client holds it, joins the clients' ATT databases into one
+(each keeps its own handles) and hands each link's events to the client that
+made it.
 
 The build (R2P2's `CMakeLists.txt`, where there is a CYW43):
 
-- defines `BLE_MIDI_RP2_BTSTACK=1` (the shared host) and
-  `BLE_MIDI_DEVICE_ENABLED=1`;
-- adds picoruby-midi_transport's `include/` and `ports/rp2040`, and this
-  gem's `include/`, to the include path;
+- defines `BLE_MIDI_DEVICE_ENABLED=1`;
+- compiles picoruby-ble's `ports/rp2040` (the shared owner), and adds
+  picoruby-midi_transport's `include/`, picoruby-ble's `ports/rp2040` and
+  this gem's `include/` to the include path;
 - turns the GATT database into `ble_midi_device_gatt.h` with pico-sdk's
   `pico_btstack_make_gatt_header` (BTstack's `compile_gatt.py`):
 
@@ -95,15 +96,19 @@ The build (R2P2's `CMakeLists.txt`, where there is a CYW43):
   ```
 
 - gives BTstack a link for the device (`MAX_NR_HCI_CONNECTIONS` in
-  picoruby-ble's `btstack_config.h`: 2 for the device and one host link).
+  picoruby-ble's `btstack_config.h`: 3, for the device, one host link and the
+  `BLE` class).
 
 Limits, against the ESP32 port:
 
 - The CYW43 must be up first: `CYW43.init` in Ruby. Until then `enable`
   reports `:error`.
-- Not alongside picoruby-ble's `BLE` class, which sets the same BTstack up
-  for itself. Use one or the other in a script (why: Midori's
-  docs/BLE_MIDI.md §3.3).
+- With picoruby-ble's `BLE` class as a peripheral, both GATT databases are
+  served side by side; the device's Generic Access service (the name) is
+  the one kept. A `BLE` peripheral starting or stopping while a central is
+  connected to us changes the database, which restarts the HCI: the links
+  drop and the device advertises again. Links made as a central (the
+  BLE-MIDI host's) alone do not restart it.
 - No task of its own. R2P2 runs the CYW43 in poll mode, so BTstack and its
   callbacks run only where the async_context is polled (picoruby-machine's
   scheduler hook and idle); `enable` calls BTstack from the VM. Sending
@@ -111,12 +116,15 @@ Limits, against the ESP32 port:
   `BLE_MIDI_DEVICE_TX_BATCH_US`.
 - Smaller rings fit the RAM: R2P2 builds with 64 packets each way
   (`BLE_MIDI_DEVICE_RX_PACKETS` / `_TX_PACKETS`; 256 by default).
-- The device stops advertising once connected (BTstack would advertise
-  again for a second link).
+- The device stops advertising once connected (the owner turns advertising
+  off on each connection, as NimBLE does).
 - Bonds are BTstack's (its flash bank); there is no forget.
 - Checked on a Pico 2 W (RP2350) with R2P2 and picoruby-midibase, sending
-  and receiving with a Mac. Not checked yet: the device and
-  picoruby-ble_midi_host at the same time. A Pico W
+  and receiving with a Mac; at the same time as picoruby-ble_midi_host
+  (a Mac and an OP-1 field, both ways), and next to a `BLE` class
+  peripheral (a phone subscribed to the peripheral's characteristic while
+  a Mac or an OP-1 field played through the device: two links as a
+  peripheral at once). A Pico W
   (RP2040) builds the same port, but R2P2's RP2040 build is femtoruby only,
   without picoruby-midibase.
 
