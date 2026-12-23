@@ -95,9 +95,13 @@ The build (R2P2's `CMakeLists.txt`, where there is a CYW43):
     ${PICORUBY_ROOT}/mrbgems/picoruby-ble_midi_device/ports/rp2040/ble_midi_device_gatt.gatt)
   ```
 
-- gives BTstack a link for the device (`MAX_NR_HCI_CONNECTIONS` in
-  picoruby-ble's `btstack_config.h`: 3, for the device, one host link and the
-  `BLE` class).
+- gives BTstack a link for the device. picoruby-ble's `btstack_config.h`
+  has 1 link by default (the `BLE` class alone); R2P2's build defines, for
+  the whole target (the BTstack sources read them too),
+  `MAX_NR_HCI_CONNECTIONS=3` (the device, one host link and the `BLE`
+  class), `MAX_NR_GATT_CLIENTS=2` and
+  `PICORUBY_BTSTACK_MAX_PERIPHERAL_LINKS=2` (the device and a `BLE`
+  peripheral connected at the same time).
 
 Limits, against the ESP32 port:
 
