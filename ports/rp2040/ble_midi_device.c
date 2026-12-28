@@ -2,21 +2,23 @@
  * PicoRuby BLE-MIDI Device - RP2040 / RP2350 port (CYW43439 + BTstack:
  * Pico W / Pico 2 W)
  *
- * The same API and behaviour as the ESP32 (NimBLE) port, on the BTstack
- * host that picoruby-midi_transport's ports/rp2040/ble_midi_btstack.c shares
- * with picoruby-ble_midi_host. The GATT database is
- * ble_midi_device_gatt.gatt, compiled by the build.
+ * The same API and behaviour as the ESP32 (NimBLE) port, as a client of
+ * picoruby-ble's shared BTstack host (ports/rp2040/btstack_owner.h), next to
+ * picoruby-ble_midi_host and the BLE class. The GATT database is
+ * ble_midi_device_gatt.gatt, compiled by the build; the owner joins it with
+ * the other clients' and hands back our own handles.
  *
  *   BTstack (polled, thread context): GAP / ATT events, characteristic
  *                      writes -> decoder -> RX ring (midi_timed_ring.h)
  *   any context      : BLE_MIDI_DEVICE_send_packet -> TX ring, asks the
- *                      owner for a work call (ble_midi_bt_request)
+ *                      owner for a work call (picoruby_btstack_request)
  *   work call        : TX ring -> encoder -> notifications; enable / disable
  *
  * Differences from the ESP32 port:
  *   - CYW43 must be up first (CYW43.init in Ruby): enable reports :error
  *     otherwise.
- *   - Not alongside the Ruby BLE class (it sets the same BTstack up).
+ *   - Advertising is claimed from the owner: the BLE class's advertising
+ *     (of higher priority) pauses ours, and ours comes back after it.
  *   - TX is not held back BLE_MIDI_DEVICE_TX_BATCH_US: it goes on the next
  *     poll of the stack, which comes at the VM's next task switch or idle.
  *   - Bonds are BTstack's (its flash bank); "forget" is not here.
@@ -36,8 +38,9 @@
 
 #include "btstack.h"
 #include "hardware/sync.h"
+#include "pico/time.h"
 
-#include "ble_midi_btstack.h"   /* picoruby-midi_transport ports/rp2040 */
+#include "btstack_owner.h"      /* picoruby-ble ports/rp2040 */
 #include "ble_midi_codec.h"     /* picoruby-midi_transport */
 #include "midi_timed_ring.h"    /* picoruby-midi_transport */
 #include "midi_transport.h"     /* picoruby-midi_transport */
@@ -97,11 +100,16 @@ static ble_midi_device_stats_t s_stats;
 static uint8_t s_adv[3 + 18];
 static uint8_t s_rsp[31];
 
-static ble_midi_bt_client_t s_client;
+static picoruby_btstack_client_t s_client;
+
+static inline int64_t now_us(void)
+{
+    return (int64_t)time_us_64();
+}
 
 static inline uint16_t now_ts(void)
 {
-    return (uint16_t)((ble_midi_bt_now_us() / 1000) & BLE_MIDI_TS_MASK);
+    return (uint16_t)((now_us() / 1000) & BLE_MIDI_TS_MASK);
 }
 
 /* ---------------------------------------------------------------------
@@ -155,11 +163,42 @@ static uint16_t att_read(hci_con_handle_t conn, uint16_t handle, uint16_t offset
     return 0;   /* BLE-MIDI: reads return no payload */
 }
 
+static void adv_stop(void);
+static void link_down(void);
+
+/* A central uses our service on a link it made through another client's
+ * advertising (all advertisers share the address: macOS reconnects a
+ * BLE-MIDI device by it, whoever advertises then). Take the link, as if it
+ * had connected through ours: one central at a time. */
+static bool adopt(hci_con_handle_t conn)
+{
+    if (!s_wanted || !s_held || s_conn != HCI_CON_HANDLE_INVALID) return false;
+    if (!picoruby_btstack_link_join(&s_client, conn)) return false;
+    adv_stop();
+    link_down();
+    s_conn = conn;
+    s_state = BLE_MIDI_DEVICE_LINKED;
+    s_stats.connections++;
+    bd_addr_t a;
+    uint8_t type = 0;
+    uint16_t interval = 0;
+    picoruby_btstack_link_peer(conn, a, &type, &interval);
+    memcpy(s_stats.peer, a, 6);
+    s_stats.peer_type = type;
+    s_stats.interval_1250us = interval;
+    s_stats.encrypted = false;
+    s_stats.bonded = false;
+    uint16_t mtu = att_server_get_mtu(conn);
+    if (mtu >= 23) s_mtu = mtu;
+    printf("BLE-MIDI device: connected %s (through another client's advertising)\n", bd_addr_to_str(a));
+    return true;
+}
+
 static int att_write(hci_con_handle_t conn, uint16_t handle, uint16_t mode,
                      uint16_t offset, uint8_t *buf, uint16_t len)
 {
     (void)mode; (void)offset;
-    if (conn != s_conn) return 0;
+    if (conn != s_conn && !adopt(conn)) return 0;
     if (handle == CCCD_HANDLE) {
         bool on = len >= 1 && (buf[0] & 0x01);
         set_subscribed(on);
@@ -168,7 +207,7 @@ static int att_write(hci_con_handle_t conn, uint16_t handle, uint16_t mode,
     }
     if (handle == VAL_HANDLE) {
         s_stats.rx_packets++;
-        s_rx_now = ble_midi_bt_now_us();
+        s_rx_now = now_us();
         s_rx_budget = rx_budget();
         if (ble_midi_decode(&s_dec, buf, len, rx_push, NULL) != 0) {
             s_stats.decode_errors = s_dec.errors;
@@ -246,7 +285,7 @@ int BLE_MIDI_DEVICE_send_packet(uint8_t cable, uint8_t cin,
     s_tx_head = next;
     restore_interrupts(irq);
     s_stats.tx_messages++;
-    ble_midi_bt_request(&s_client);
+    picoruby_btstack_request(&s_client);
     return 0;
 }
 
@@ -258,17 +297,19 @@ static bool notify(const uint8_t *buf, size_t len)
     if (conn == HCI_CON_HANDLE_INVALID || !s_subscribed) return true;
     if (!att_server_can_send_packet_now(conn)) {
         s_stats.tx_retries++;
-        att_server_request_can_send_now_event(conn);
+        picoruby_btstack_request_can_send_now(&s_client, conn);
         return false;
     }
-    uint8_t rc = att_server_notify(conn, VAL_HANDLE, buf, (uint16_t)len);
+    uint16_t handle = picoruby_btstack_att_handle(&s_client, VAL_HANDLE);
+    if (handle == 0) return true;
+    uint8_t rc = att_server_notify(conn, handle, buf, (uint16_t)len);
     if (rc == ERROR_CODE_SUCCESS) {
         s_stats.tx_packets++;
         return true;
     }
     if (rc == BTSTACK_ACL_BUFFERS_FULL) {
         s_stats.tx_retries++;
-        att_server_request_can_send_now_event(conn);
+        picoruby_btstack_request_can_send_now(&s_client, conn);
         return false;
     }
     return true;
@@ -332,15 +373,20 @@ static void tx_flush(void)
 
 static void adv_stop(void)
 {
-    if (!s_adv_on) return;
-    gap_advertisements_enable(0);
     s_adv_on = false;
+    picoruby_btstack_unclaim(&s_client, PICORUBY_BTSTACK_PROC_ADV);
 }
 
 static void adv_start(void)
 {
-    if (!s_wanted || !s_held || !ble_midi_bt_ready() || s_conn != HCI_CON_HANDLE_INVALID) return;
+    if (!s_wanted || !s_held || !picoruby_btstack_ready() || s_conn != HCI_CON_HANDLE_INVALID) return;
     if (s_adv_on) return;
+    /* the BLE class may be advertising (it has priority): then ours waits
+     * for proc_free */
+    if (!picoruby_btstack_claim(&s_client, PICORUBY_BTSTACK_PROC_ADV)) {
+        s_state = BLE_MIDI_DEVICE_STARTING;
+        return;
+    }
 
     /* flags: LE General Discoverable, BR/EDR not supported */
     size_t n = 0;
@@ -365,7 +411,7 @@ static void adv_start(void)
                                   0, 0, null_addr, 0x07, 0x00);
     gap_advertisements_set_data((uint8_t)n, s_adv);
     gap_scan_response_set_data((uint8_t)(name_len + 2), s_rsp);
-    gap_advertisements_enable(1);
+    picoruby_btstack_advertise(&s_client, true);
     s_adv_on = true;
     s_state = BLE_MIDI_DEVICE_ADVERTISING;
 }
@@ -389,18 +435,13 @@ static void on_event(uint8_t packet_type, uint16_t channel, uint8_t *packet, uin
     switch (hci_event_packet_get_type(packet)) {
     case HCI_EVENT_META_GAP:
         if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE) break;
-        /* ours: we are the peripheral (role 1) */
+        /* The owner hands us the links our advertising made, and has
+         * turned the advertising off (one central at a time) */
         if (gap_subevent_le_connection_complete_get_role(packet) != HCI_ROLE_SLAVE) break;
-        if (!s_adv_on) break;
-        /* The controller stops advertising on a connection, but BTstack
-         * would start it again while it may take another link
-         * (MAX_NR_HCI_CONNECTIONS 2): one central at a time */
-        gap_advertisements_enable(0);
-        s_adv_on = false;
         if (gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
-            adv_start();
             break;
         }
+        s_adv_on = false;
         {
             hci_con_handle_t conn = gap_subevent_le_connection_complete_get_connection_handle(packet);
             link_down();
@@ -485,8 +526,9 @@ static void client_ready(void)
     adv_start();
 }
 
-static void client_down(void)
+static void client_down(int reason)
 {
+    (void)reason;
     bool was = s_subscribed;
     link_down();
     s_adv_on = false;
@@ -499,20 +541,36 @@ static void client_work(void)
     tx_flush();
 }
 
-static ble_midi_bt_client_t s_client = {
+/* The BLE class took the advertising: the owner has stopped it */
+static void client_yield(int proc)
+{
+    if (proc != PICORUBY_BTSTACK_PROC_ADV) return;
+    s_adv_on = false;
+    if (s_wanted && s_conn == HCI_CON_HANDLE_INVALID) s_state = BLE_MIDI_DEVICE_STARTING;
+}
+
+static void client_proc_free(int proc)
+{
+    if (proc == PICORUBY_BTSTACK_PROC_ADV) adv_start();
+}
+
+static picoruby_btstack_client_t s_client = {
     .name = "BLE-MIDI device",
+    .priority = 0,
     .on_ready = client_ready,
-    .on_down = client_down,
+    .on_reset = client_down,
     .on_event = on_event,
     .on_work = client_work,
+    .yield = client_yield,
+    .proc_free = client_proc_free,
 };
 
 static void do_enable(void)
 {
     if (!s_wanted || s_held) return;
     s_state = BLE_MIDI_DEVICE_STARTING;
-    ble_midi_bt_set_att_db(profile_data, att_read, att_write);
-    if (ble_midi_bt_acquire(&s_client) != 0) {
+    picoruby_btstack_set_att_db(&s_client, profile_data, att_read, att_write);
+    if (picoruby_btstack_acquire(&s_client) != 0) {
         s_state = BLE_MIDI_DEVICE_ERROR;
         return;
     }
@@ -530,7 +588,7 @@ static void do_disable(void)
     link_down();
     if (was) MIDI_transport_notify(s_bit, MIDI_TRANSPORT_EV_DISCONNECTED);
     s_held = false;
-    ble_midi_bt_release(&s_client);
+    picoruby_btstack_release(&s_client);
     s_state = BLE_MIDI_DEVICE_OFF;
 }
 
