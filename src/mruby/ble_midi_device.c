@@ -9,6 +9,7 @@
 #include <mruby/class.h>
 #include <mruby/string.h>
 #include <mruby/hash.h>
+#include <mruby/numeric.h>
 
 #include "../../include/ble_midi_device.h"
 #include "midi_packet.h"   /* picoruby-midi_transport */
@@ -88,7 +89,9 @@ mrb_bmd_read_byte(mrb_state *mrb, mrb_value self)
 static mrb_value
 mrb_bmd_read_timestamp_us(mrb_state *mrb, mrb_value self)
 {
-    return s_read_sent ? mrb_int_value(mrb, (mrb_int)s_read_sent) : mrb_nil_value();
+    /* 64-bit: past mrb_int it becomes a Bignum, as Machine.uptime_us does,
+     * instead of wrapping (a 32-bit mrb_int holds about 35 minutes) */
+    return s_read_sent ? mrb_int64_value(mrb, s_read_sent) : mrb_nil_value();
 }
 
 static int
