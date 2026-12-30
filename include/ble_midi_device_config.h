@@ -63,6 +63,11 @@
 #define BLE_MIDI_DEVICE_TX_BATCH_US 1000
 #endif
 
+/* A notification NimBLE refused (no buffers yet) is tried again after this */
+#ifndef BLE_MIDI_DEVICE_TX_RETRY_US
+#define BLE_MIDI_DEVICE_TX_RETRY_US 2000
+#endif
+
 /* The gem's task: same core as the NimBLE host task, below it */
 #ifndef BLE_MIDI_DEVICE_TASK_CORE
 #ifdef CONFIG_BT_NIMBLE_PINNED_TO_CORE
