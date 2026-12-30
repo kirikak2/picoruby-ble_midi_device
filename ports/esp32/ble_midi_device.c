@@ -85,7 +85,6 @@ static tx_entry_t *s_tx;
 static volatile uint32_t s_tx_head, s_tx_tail;
 static portMUX_TYPE s_tx_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t *s_txbuf;            /* TX_BUF_MAX */
-static size_t s_tx_pending;         /* a notification refused, to send again */
 static uint8_t s_tx_done;           /* how far the oldest TX entry got (SysEx) */
 static ble_midi_encoder_t s_enc;
 static bool s_enc_open;             /* s_enc holds a packet being filled */
@@ -223,7 +222,6 @@ static void tx_clear(void)
     portENTER_CRITICAL(&s_tx_mux);
     s_tx_tail = s_tx_head;
     portEXIT_CRITICAL(&s_tx_mux);
-    s_tx_pending = 0;
     s_tx_done = 0;
     s_enc_open = false;
     s_enc.sysex_open = false;
@@ -288,58 +286,54 @@ static bool notify(const uint8_t *buf, size_t len)
     return true;
 }
 
-/* Returns true when it has to run again soon (a notification was refused) */
+/* Returns true when it has to run again soon (a notification was refused).
+ * A refused packet stays open: what is queued meanwhile joins it (each
+ * message keeps its own timestamp), so a busy link sends fewer, fuller
+ * notifications instead of falling further behind. */
 static bool tx_flush(void)
 {
     if (!BLE_MIDI_DEVICE_is_connected()) {
         tx_clear();
         return false;
     }
-    if (s_tx_pending) {
-        if (!notify(s_txbuf, s_tx_pending)) return true;
-        s_tx_pending = 0;
-        s_enc_open = false;
-    }
     size_t cap = (size_t)s_mtu - 3;
     if (cap > TX_BUF_MAX) cap = TX_BUF_MAX;
     if (cap < 5) cap = 5;
 
     for (;;) {
-        tx_entry_t ent;
-        portENTER_CRITICAL(&s_tx_mux);
-        bool empty = (s_tx_tail == s_tx_head);
-        if (!empty) ent = s_tx[s_tx_tail];
-        portEXIT_CRITICAL(&s_tx_mux);
-        if (empty) break;
-
-        if (!s_enc_open) {
-            ble_midi_encoder_begin(&s_enc, s_txbuf, cap, ent.ts);
-            s_enc_open = true;
-        }
-        uint8_t done = s_tx_done;
-        if (ble_midi_encode(&s_enc, ent.p, ent.ts, &done)) {
-            s_tx_done = 0;
+        bool full = false;
+        for (;;) {
+            tx_entry_t ent;
             portENTER_CRITICAL(&s_tx_mux);
-            s_tx_tail = (s_tx_tail + 1) & TX_MASK;
+            bool empty = (s_tx_tail == s_tx_head);
+            if (!empty) ent = s_tx[s_tx_tail];
             portEXIT_CRITICAL(&s_tx_mux);
-            continue;
+            if (empty) break;
+
+            if (!s_enc_open) {
+                ble_midi_encoder_begin(&s_enc, s_txbuf, cap, ent.ts);
+                s_enc_open = true;
+            }
+            uint8_t done = s_tx_done;
+            if (ble_midi_encode(&s_enc, ent.p, ent.ts, &done)) {
+                s_tx_done = 0;
+                portENTER_CRITICAL(&s_tx_mux);
+                s_tx_tail = (s_tx_tail + 1) & TX_MASK;
+                portEXIT_CRITICAL(&s_tx_mux);
+                continue;
+            }
+            s_tx_done = done;
+            full = true;
+            break;
         }
-        s_tx_done = done;
-        /* packet full */
-        if (!notify(s_txbuf, s_enc.len)) {
-            s_tx_pending = s_enc.len;
-            return true;
+        if (!s_enc_open || !ble_midi_encoder_pending(&s_enc)) {
+            s_enc_open = false;
+            return false;
         }
+        if (!notify(s_txbuf, s_enc.len)) return true;   /* kept open */
         s_enc_open = false;
+        if (!full) return false;
     }
-    if (s_enc_open && ble_midi_encoder_pending(&s_enc)) {
-        if (!notify(s_txbuf, s_enc.len)) {
-            s_tx_pending = s_enc.len;
-            return true;
-        }
-    }
-    s_enc_open = false;
-    return false;
 }
 
 /* ---------------------------------------------------------------------
@@ -638,11 +632,9 @@ static void do_disable(void)
 static void device_task(void *arg)
 {
     (void)arg;
-    bool again = false;
     for (;;) {
         uint32_t bits = 0;
-        TickType_t wait = again ? 1 : portMAX_DELAY;
-        xTaskNotifyWait(0, UINT32_MAX, &bits, wait);
+        xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
         if (bits & NB_ENABLE) do_enable();
         if (bits & NB_DISABLE) do_disable();
         if ((bits & NB_ADV) && s_held) adv_start();
@@ -650,7 +642,11 @@ static void device_task(void *arg)
             uint16_t conn = s_conn;
             if (conn != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
         }
-        again = tx_flush();
+        /* Refused: again in a moment. (Not a tick later: at 100 Hz that is
+         * 10 ms, which a beat hears.) */
+        if (tx_flush() && !esp_timer_is_active(s_batch_timer)) {
+            esp_timer_start_once(s_batch_timer, BLE_MIDI_DEVICE_TX_RETRY_US);
+        }
     }
 }
 
